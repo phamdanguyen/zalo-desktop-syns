@@ -31,9 +31,12 @@ $resArgs += "/resource:$nodeExe,node/node.exe"
 $resArgs += "/resource:$(Join-Path $appDir 'cli.js'),app/cli.js"
 $resArgs += "/resource:$ico,app.ico"   # tên KHÔNG có '/' → không bị giải nén; Program.cs nạp icon nhiều cỡ từ đây
 Get-ChildItem (Join-Path $appDir 'lib\*.js') | ForEach-Object { $resArgs += "/resource:$($_.FullName),app/lib/$($_.Name)" }
-# chỉ những tệp engine thực sự require lúc chạy (discover_568_groups.js là công cụ dòng lệnh riêng, app không dùng)
-foreach ($f in 'daily_sync_568.js', 'lib_audit.js', 'lib_snapshot.js') {
-  $resArgs += "/resource:$(Join-Path $root "scripts\$f"),engine/$f"
+# Engine: daily_sync_568.js + MỌI lib_*.js mà nó require lúc chạy (bỏ *.test.js). Dùng glob để
+# không sót khi engine tách thêm lib (lib_run/lib_transcript/lib_media/lib_goc/lib_config...).
+# Các tool CLI rời (discover_568_groups.js, set_gdrive_folder.js, verify_system_health.js...) app không require.
+$resArgs += "/resource:$(Join-Path $root 'scripts\daily_sync_568.js'),engine/daily_sync_568.js"
+Get-ChildItem (Join-Path $root 'scripts\lib_*.js') | Where-Object { $_.Name -notlike '*.test.js' } | ForEach-Object {
+  $resArgs += "/resource:$($_.FullName),engine/$($_.Name)"
 }
 
 $refs = @('/reference:System.dll', '/reference:System.Core.dll', '/reference:System.Drawing.dll', '/reference:System.Windows.Forms.dll', "/reference:$webExt")
