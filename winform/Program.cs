@@ -157,6 +157,10 @@ namespace ZaloSync
         Dictionary<string, object> account;   // tài khoản Zalo đã chọn
         string coreDir, uid, key;
         List<Dictionary<string, object>> groups = new List<Dictionary<string, object>>();
+        // Lựa chọn giữa các bước wizard — giữ lại khi Quay lại/Tiếp tục. Hội thoại cá nhân được gộp
+        // chung vào targetGroups khi lưu (engine đồng bộ y như nhóm).
+        List<Dictionary<string, object>> pickedGroups = new List<Dictionary<string, object>>();
+        List<Dictionary<string, object>> pickedPersonal = new List<Dictionary<string, object>>();
         Dictionary<string, object> savedCfg;  // cấu hình đang dùng khi "Thiết lập lại" → wizard điền sẵn; null = thiết lập mới
 
         object Saved(string k) { object v; return savedCfg != null && savedCfg.TryGetValue(k, out v) ? v : null; }
@@ -464,17 +468,92 @@ namespace ZaloSync
             next.Enabled = checkedIds.Count > 0;
             next.Click += (s, e) =>
             {
-                var picked = groups.Where(g => checkedIds.Contains(Convert.ToString(g["id"]))).ToList();
-                ShowStep4(picked);
+                pickedGroups = groups.Where(g => checkedIds.Contains(Convert.ToString(g["id"]))).ToList();
+                ShowStepPersonal();
             };
 
             render(""); // hiển thị tất cả lúc đầu
         }
 
+        // ---- BƯỚC 4: chọn HỘI THOẠI CÁ NHÂN cần đồng bộ (song song với chọn nhóm; có ô tìm kiếm) ----
+        Label MutedLabel(string t) { return new Label { Text = t, UseMnemonic = false, ForeColor = MUTED, AutoSize = true, Margin = new Padding(6, 4, 0, 0) }; }
+
+        async void ShowStepPersonal()
+        {
+            var title = H2("Bước 4 — Chọn hội thoại cá nhân cần đồng bộ");
+            var info = P("Đang đọc danh sách hội thoại cá nhân…");
+            var searchBox = Input();
+            var searchRow = Split(searchBox, MutedLabel("🔎 Tìm theo tên / SĐT"));
+            var clb = new CheckedListBox { Dock = DockStyle.Fill, IntegralHeight = false, Margin = new Padding(0, 4, 0, 0), BackColor = PANEL, ForeColor = TEXT, BorderStyle = BorderStyle.FixedSingle, CheckOnClick = true };
+            var selAll = Btn("Chọn tất cả (đang hiện)"); var selNone = Btn("Bỏ chọn (đang hiện)");
+            var next = Btn("Tiếp tục →", true);
+            var back = Btn("← Quay lại");
+            SetPage(clb, title, info, searchRow, Row(selAll, selNone), clb, Nav(back, next));
+
+            back.Click += (s, e) => ShowStep3();
+
+            var r = await Task.Run(() => Cli.RunJson("discover-personal --dir " + Cli.Esc(coreDir) + " --key " + Cli.Esc(key)));
+            if (!Convert.ToBoolean(r["ok"])) { info.Text = "✗ " + r["error"]; info.ForeColor = Color.FromArgb(248, 81, 73); return; }
+            // Chỉ các hội thoại ĐÃ CÓ DỮ LIỆU trên máy mới đồng bộ được (mở hội thoại trong Zalo để tải về).
+            var convs = ((object[])r["conversations"]).Cast<Dictionary<string, object>>()
+                .Where(c => c.ContainsKey("hasDb") && Convert.ToBoolean(c["hasDb"])).ToList();
+
+            // Trạng thái tích: nếu quay lại → giữ lựa chọn trước; nếu thiết lập lại → giữ các hội thoại cá nhân đang đồng bộ.
+            var savedTg = Saved("targetGroups") as object[];
+            var savedIds = savedTg == null ? new HashSet<string>() : new HashSet<string>(savedTg.Cast<Dictionary<string, object>>().Select(g => Convert.ToString(g["id"])));
+            var checkedIds = new HashSet<string>();
+            if (pickedPersonal.Count > 0) foreach (var p in pickedPersonal) checkedIds.Add(Convert.ToString(p["id"]));
+            else foreach (var c in convs) { string id = Convert.ToString(c["id"]); if (savedIds.Contains(id)) checkedIds.Add(id); }
+
+            var shown = new List<Dictionary<string, object>>();
+            bool rendering = false;
+
+            Action updateInfo = () =>
+                info.Text = "Đã chọn " + checkedIds.Count + " hội thoại cá nhân (không bắt buộc)"
+                    + "  ·  " + convs.Count + " hội thoại có dữ liệu" + (shown.Count != convs.Count ? ", đang hiện " + shown.Count : "") + ".";
+
+            Action<string> render = (filter) =>
+            {
+                rendering = true;
+                string f = Fold(filter);
+                clb.BeginUpdate(); clb.Items.Clear(); shown.Clear();
+                foreach (var c in convs)
+                {
+                    string name = Convert.ToString(c["name"]);
+                    string phone = Convert.ToString(c["phone"]);
+                    if (f.Length > 0 && !Fold(name + " " + phone).Contains(f)) continue;
+                    shown.Add(c);
+                    clb.Items.Add(name + "   (" + c["numMsg"] + " tin" + (string.IsNullOrEmpty(phone) ? "" : ", " + phone) + ")", checkedIds.Contains(Convert.ToString(c["id"])));
+                }
+                clb.EndUpdate(); rendering = false; updateInfo();
+            };
+
+            clb.ItemCheck += (s, e) => BeginInvoke((Action)(() =>
+            {
+                if (rendering || e.Index < 0 || e.Index >= shown.Count) return;
+                string id = Convert.ToString(shown[e.Index]["id"]);
+                if (e.NewValue == CheckState.Checked) checkedIds.Add(id); else checkedIds.Remove(id);
+                updateInfo();
+            }));
+            searchBox.TextChanged += (s, e) => render(searchBox.Text.Trim());
+            selAll.Click += (s, e) => { foreach (var c in shown) checkedIds.Add(Convert.ToString(c["id"])); render(searchBox.Text.Trim()); };
+            selNone.Click += (s, e) => { foreach (var c in shown) checkedIds.Remove(Convert.ToString(c["id"])); render(searchBox.Text.Trim()); };
+            next.Click += (s, e) =>
+            {
+                pickedPersonal = convs.Where(c => checkedIds.Contains(Convert.ToString(c["id"])))
+                    .Select(c => new Dictionary<string, object> { { "id", c["id"] }, { "name", c["name"] } }).ToList();
+                var merged = new List<Dictionary<string, object>>(pickedGroups);
+                merged.AddRange(pickedPersonal);
+                ShowStep4(merged);
+            };
+
+            render("");
+        }
+
         // ---- BƯỚC 4: nơi lưu & lịch ----
         void ShowStep4(List<Dictionary<string, object>> picked)
         {
-            var title = H2("Bước 4 — Nơi lưu & lịch chạy");
+            var title = H2("Bước 5 — Nơi lưu & lịch chạy");
             var l1 = P("Tên dự án (hiển thị trong báo cáo):");
             // "Thiết lập lại" điền sẵn thiết lập đang dùng — không âm thầm đổi về mặc định khi bấm Hoàn tất.
             var projBox = Input(Convert.ToString(Saved("projectLabel") ?? "Zalo Sync — dữ liệu nhóm công trường"));
@@ -494,7 +573,7 @@ namespace ZaloSync
             SetPage(nav, title, l1, projBox, l2, Split(dirBox, browse), l3, timePick, status, nav);
 
             browse.Click += (s, e) => { using (var d = new FolderBrowserDialog { SelectedPath = dirBox.Text.Trim() }) { if (d.ShowDialog() == DialogResult.OK) dirBox.Text = d.SelectedPath; } };
-            back.Click += (s, e) => ShowStep3();
+            back.Click += (s, e) => ShowStepPersonal();
             finish.Click += async (s, e) =>
             {
                 finish.Enabled = false; status.Text = "⏳ Đang lưu cấu hình…"; status.ForeColor = MUTED;
@@ -529,13 +608,11 @@ namespace ZaloSync
             var runDry = Btn("Chạy thử");
             var toggle = Btn("⏰ Tự động");
             var autostartBtn = Btn("🪟 Khởi động cùng Win");
-            var personalBtn = Btn("💬 Tin nhắn cá nhân");
             var openData = Btn("📁 Thư mục dữ liệu");
             var exportLog = Btn("📋 Xuất log");
             var recfg = Btn("⚙ Thiết lập lại");
             logBox = new TextBox { Dock = DockStyle.Fill, Margin = new Padding(0, 8, 0, 0), Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, BackColor = Color.FromArgb(10, 14, 18), ForeColor = Color.FromArgb(201, 212, 224), Font = new Font("Consolas", 9f), WordWrap = false };
-            SetPage(logBox, title, cards, Row(runNow, runDry, toggle, autostartBtn, personalBtn, openData, exportLog, recfg), logBox);
-            personalBtn.Click += (s, e) => ShowPersonal();
+            SetPage(logBox, title, cards, Row(runNow, runDry, toggle, autostartBtn, openData, exportLog, recfg), logBox);
 
             Func<Task> refresh = async () =>
             {
@@ -611,100 +688,6 @@ namespace ZaloSync
             };
         }
 
-        // ---- TAB TIN NHẮN CÁ NHÂN: liệt kê hội thoại 1-1, lọc theo tên, tìm từ khóa, xuất ra tệp ----
-        Label MutedLabel(string t) { return new Label { Text = t, UseMnemonic = false, ForeColor = MUTED, AutoSize = true, Margin = new Padding(6, 4, 0, 0) }; }
-
-        async void ShowPersonal()
-        {
-            var title = H2("Tin nhắn cá nhân");
-            var desc = P("Tải & tìm kiếm tin nhắn hội thoại 1-1 CỦA CHÍNH BẠN (chỉ đọc, không gửi đi đâu).");
-            var convSearch = Input();
-            var convSearchRow = Split(convSearch, MutedLabel("🔎 Lọc theo tên / SĐT"));
-            var list = new ListBox { Dock = DockStyle.Fill, IntegralHeight = false, Margin = new Padding(0, 4, 0, 0), BackColor = PANEL, ForeColor = TEXT, BorderStyle = BorderStyle.FixedSingle };
-            var kw = Input();
-            var kwRow = Split(kw, MutedLabel("🔎 Từ khóa trong tin nhắn (để trống = tải tất cả)"));
-            var exportBtn = Btn("⬇ Xuất ra tệp", true); exportBtn.Enabled = false;
-            var back = Btn("← Quay lại");
-            var status = new Label { AutoSize = true, Dock = DockStyle.Fill, Margin = new Padding(0, 8, 0, 0), ForeColor = MUTED };
-            SetPage(list, title, desc, convSearchRow, list, kwRow, Row(exportBtn, back), status);
-
-            back.Click += async (s, e) => { await ShowDashboard(); };
-
-            // Lấy coreDir/key/uid từ cấu hình đang dùng.
-            var gc = await Task.Run(() => Cli.RunJson("get-config"));
-            var cfg = gc.ContainsKey("config") ? gc["config"] as Dictionary<string, object> : null;
-            if (cfg == null) { status.Text = "✗ Chưa có cấu hình. Hãy hoàn tất Thiết lập trước."; status.ForeColor = Color.FromArgb(248, 81, 73); return; }
-            string pcore = Convert.ToString(cfg.ContainsKey("zaloDataDir") ? cfg["zaloDataDir"] : null);
-            string pkey = Convert.ToString(cfg.ContainsKey("key") ? cfg["key"] : null);
-            string dataDir = cfg.ContainsKey("downloadDir") ? Path.GetFullPath(Convert.ToString(cfg["downloadDir"])) : _dataDir;
-            string ownUid = "0";
-            var ap = cfg.ContainsKey("_app") ? cfg["_app"] as Dictionary<string, object> : null;
-            if (ap != null && ap.ContainsKey("uid")) ownUid = Convert.ToString(ap["uid"]);
-
-            status.Text = "⏳ Đang đọc danh sách hội thoại cá nhân…";
-            var r = await Task.Run(() => Cli.RunJson("discover-personal --dir " + Cli.Esc(pcore) + " --key " + Cli.Esc(pkey)));
-            if (!Convert.ToBoolean(r["ok"])) { status.Text = "✗ " + r["error"]; status.ForeColor = Color.FromArgb(248, 81, 73); return; }
-            var convs = ((object[])r["conversations"]).Cast<Dictionary<string, object>>().ToList();
-            var shown = new List<Dictionary<string, object>>();
-
-            Action<string> render = (filter) =>
-            {
-                string f = Fold(filter);
-                list.BeginUpdate(); list.Items.Clear(); shown.Clear();
-                foreach (var c in convs)
-                {
-                    string name = Convert.ToString(c["name"]);
-                    string phone = Convert.ToString(c["phone"]);
-                    bool hasDb = c.ContainsKey("hasDb") && Convert.ToBoolean(c["hasDb"]);
-                    if (!hasDb) continue; // chỉ hiện hội thoại có dữ liệu trên máy
-                    if (f.Length > 0 && !Fold(name + " " + phone).Contains(f)) continue;
-                    shown.Add(c);
-                    list.Items.Add(name + "   (" + c["numMsg"] + " tin" + (string.IsNullOrEmpty(phone) ? "" : ", " + phone) + ")");
-                }
-                list.EndUpdate();
-                status.Text = "Có " + convs.Count(x => x.ContainsKey("hasDb") && Convert.ToBoolean(x["hasDb"])) + " hội thoại cá nhân có dữ liệu" + (shown.Count != list.Items.Count ? "" : "") + "  ·  đang hiện " + shown.Count + ". Chọn 1 hội thoại để xuất.";
-                status.ForeColor = MUTED;
-            };
-            convSearch.TextChanged += (s, e) => render(convSearch.Text.Trim());
-            list.SelectedIndexChanged += (s, e) => exportBtn.Enabled = list.SelectedIndex >= 0;
-            render("");
-
-            exportBtn.Click += async (s, e) =>
-            {
-                int i = list.SelectedIndex;
-                if (i < 0 || i >= shown.Count) return;
-                exportBtn.Enabled = false;
-                var conv = shown[i];
-                string convId = Convert.ToString(conv["id"]);
-                string name = Convert.ToString(conv["name"]);
-                string keyword = kw.Text.Trim();
-                string safe = name;
-                foreach (char bad in Path.GetInvalidFileNameChars()) safe = safe.Replace(bad, '_');
-                if (safe.Length > 40) safe = safe.Substring(0, 40);
-                string baseDir = string.IsNullOrEmpty(dataDir) ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "ZaloSync", "data") : dataDir;
-                string outDir = Path.Combine(baseDir, "TinNhanCaNhan");
-                string stamp = DateTime.Now.ToString("yyyyMMdd_HHmmss");
-                string outFile = Path.Combine(outDir, safe + "_" + convId + (keyword.Length > 0 ? "_tim_" + Fold(keyword).Replace(' ', '-') : "") + "_" + stamp + ".jsonl");
-                status.Text = "⏳ Đang xuất" + (keyword.Length > 0 ? " (lọc “" + keyword + "”)" : "") + "…"; status.ForeColor = MUTED;
-                string tail = "export-personal --dir " + Cli.Esc(pcore) + " --key " + Cli.Esc(pkey)
-                    + " --conv " + Cli.Esc(convId) + " --own " + Cli.Esc(ownUid) + " --peer " + Cli.Esc(name)
-                    + (keyword.Length > 0 ? " --search " + Cli.Esc(keyword) : "")
-                    + " --out " + Cli.Esc(outFile);
-                try
-                {
-                    var er = await Task.Run(() => Cli.RunJson(tail));
-                    if (er.ContainsKey("ok") && Convert.ToBoolean(er["ok"]))
-                    {
-                        status.Text = "✔ Đã xuất " + er["matched"] + "/" + er["total"] + " tin → " + Convert.ToString(er["file"]);
-                        status.ForeColor = Color.FromArgb(46, 160, 67);
-                        await Task.Run(() => Cli.Run("open-folder --path " + Cli.Esc(outDir)));
-                    }
-                    else { status.Text = "✗ " + (er.ContainsKey("error") ? er["error"] : "Xuất thất bại."); status.ForeColor = Color.FromArgb(248, 81, 73); }
-                }
-                catch (Exception ex) { status.Text = "✗ " + ex.Message; status.ForeColor = Color.FromArgb(248, 81, 73); }
-                exportBtn.Enabled = true;
-            };
-        }
 
         async Task DoRun(bool all, bool dry, Button runNow, Button runDry)
         {
