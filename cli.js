@@ -12,6 +12,9 @@
  *   node cli.js save-config --payload <file.json>
  *   node cli.js status
  *   node cli.js schedule-get | schedule-set --time HH:MM | schedule-del | schedule-refresh
+ *   node cli.js autostart-get | autostart-set [--exe <path>] | autostart-del   (khởi động cùng Windows)
+ *   node cli.js discover-personal --dir <coreDir> --key <hex32>                 (liệt kê hội thoại 1-1)
+ *   node cli.js export-personal --dir <coreDir> --key <hex32> --conv <id> [--search <kw>] [--own <uid>] [--peer <name>] [--out <file>]
  *   node cli.js run [--all] [--dry-run]
  *   node cli.js log --tail 300
  *   node cli.js export-log [--out <file>]
@@ -27,6 +30,8 @@ const scheduler = require('./lib/task_scheduler');
 const runner = require('./lib/runner');
 const logExport = require('./lib/log_export');
 const legacy = require('./lib/legacy_migrate');
+const autostart = require('./lib/autostart');
+const personal = require('./lib/personal_messages');
 
 function parseArgs(argv) {
   const o = {};
@@ -103,6 +108,22 @@ async function main() {
     case 'schedule-set': return out(scheduler.install(a.time));
     case 'schedule-del': return out(scheduler.uninstall());
     case 'schedule-refresh': return out(scheduler.refresh());
+    case 'autostart-get': return out(autostart.status());
+    case 'autostart-set': return out(autostart.enable(a.exe));
+    case 'autostart-del': return out(autostart.disable());
+    case 'discover-personal': {
+      if (!a.dir || !a.key) return fail('thiếu --dir/--key');
+      return out(personal.discoverPersonal({ zaloDataDir: a.dir, key: a.key }));
+    }
+    case 'export-personal': {
+      if (!a.dir || !a.key || !a.conv) return fail('thiếu --dir/--key/--conv');
+      return out(personal.exportPersonal({
+        zaloDataDir: a.dir, key: a.key, convId: a.conv,
+        search: a.search === true ? '' : a.search,
+        ownUid: a.own, peerName: a.peer, outFile: a.out,
+        limit: a.limit ? parseInt(a.limit, 10) : 0,
+      }));
+    }
     case 'log': {
       const p = configStore.paths();
       let text = ''; try { text = fs.readFileSync(p.logFile, 'utf8'); } catch {}
